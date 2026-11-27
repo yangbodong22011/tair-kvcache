@@ -1,0 +1,50 @@
+{
+  "storage_config": {
+    "type": "file",
+    "global_unique_name": "baseline_file",
+    "storage_spec": {
+      "root_path": "",
+      "key_count_per_file": 8
+    }
+  },
+  "instance_group": {
+    "name": "default",
+    "storage_candidates": [
+      "baseline_file"
+    ],
+    "global_quota_group_name": "default_quota_group",
+    "max_instance_count": 1000,
+    "quota": {
+      "capacity": 200000000000,
+      "quota_config": [
+        {
+          "storage_type": "file",
+          "capacity": 200000000000
+        }
+      ]
+    },
+    "cache_config": {
+      "reclaim_strategy": {
+        "reclaim_policy": 1,
+        "trigger_strategy": {
+          "used_percentage": 0.95
+        },
+        "delay_before_delete_ms": 1000
+      },
+      "cache_prefer_strategy": 2,
+      "meta_indexer_config": {
+        "max_key_count": 1000000,
+        "mutex_shard_num": 16,
+        "batch_key_size": 16,
+        "meta_cache_policy_config": {
+          "type": "LRU",
+          "capacity": 10000,
+          "cache_shard_bits": 0,
+          "high_pri_pool_ratio": 0.0
+        }
+      }
+    },
+    "user_data": "single node reproducible baseline",
+    "version": 1
+  }
+}

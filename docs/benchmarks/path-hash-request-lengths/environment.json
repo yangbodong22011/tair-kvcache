@@ -1,0 +1,29 @@
+{
+  "python": "3.11.6",
+  "kernel": "6.6.102-5.3.1.alnx4.x86_64",
+  "libc": [
+    "glibc",
+    "2.38"
+  ],
+  "cpu": [
+    "CPU(s):                                  32",
+    "Model name:                              Intel(R) Xeon(R) Platinum 8369B CPU @ 2.90GHz",
+    "NUMA node(s):                            1"
+  ],
+  "gpus": "index, name, memory.total [MiB], driver_version\n0, NVIDIA A10, 23028 MiB, 580.126.09\n1, NVIDIA A10, 23028 MiB, 580.126.09",
+  "packages": {
+    "sglang": "0.0.0.dev23359+g385262cab",
+    "torch": "2.14.1",
+    "transformers": "5.19.0",
+    "numpy": "2.3.5",
+    "requests": "2.32.3",
+    "huggingface_hub": "1.33.0",
+    "triton": "3.8.0",
+    "kvcm-py-client": "0.0.1+20261126122317.b9aedc97",
+    "kvcm-sglang-connector": "0.0.1+20261126122317.b9aedc97",
+    "safetensors": "0.8.0",
+    "uvicorn": "0.54.0",
+    "fastapi": "0.165.0"
+  },
+  "docker": "29.5.2"
+}
