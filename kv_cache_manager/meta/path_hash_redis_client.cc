@@ -1,5 +1,6 @@
 #include "kv_cache_manager/meta/path_hash_redis_client.h"
 
+#include <algorithm>
 #include <unordered_map>
 
 namespace kv_cache_manager {
@@ -61,29 +62,13 @@ end
 return results
 )lua";
 
-// The result is aligned to the requested block keys, preserving masked
-// positions and explicit misses for the existing KVCM location selector.
-constexpr char kReadPrefix[] = R"lua(
-local chain = ARGV[1]
-local width = tonumber(ARGV[2])
-local fields_by_depth = {}
-for offset = 0, #chain - 1, width do
-    local segment = string.sub(chain, offset + 1, offset + width)
-    local rows = redis.call('PHPREFIXES', KEYS[1], segment, 'LENGTHS', 'WITHVALUES')
-    for _, row in ipairs(rows) do
-        fields_by_depth[offset + row[1]] = row[2]
-    end
-end
+// A block created by a checkpoint, a different chain origin, or an older
+// writer may have a different canonical path. Resolve only those point reads.
+constexpr char kReadCanonical[] = R"lua(
 local result = {}
-for i = 3, #ARGV, 2 do
-    local fields = fields_by_depth[tonumber(ARGV[i])]
-    if not fields then
-        local path = redis.call('HGET', KEYS[2], ARGV[i + 1])
-        if path then
-            fields = redis.call('PHGETALL', KEYS[1], path)
-        end
-    end
-    result[#result + 1] = fields or {}
+for i, id in ipairs(ARGV) do
+    local path = redis.call('HGET', KEYS[2], id)
+    result[i] = path and redis.call('PHGETALL', KEYS[1], path) or {}
 end
 return result
 )lua";
@@ -169,22 +154,92 @@ PathHashRedisClient::GetPrefixFields(const KeyVector &keys, const KeyVector &cha
     if (keys.empty()) {
         return {};
     }
-    BlockPath path(&chain);
-    CmdArgs command{"EVAL_RO", kReadPrefix, "2", tree_key_, aliases_key_, std::move(path.bytes),
-                    std::to_string(kSegmentBytes)};
-    for (auto key : keys) {
-        const auto depth = path.depths.find(key);
-        command.push_back(std::to_string(depth == path.depths.end() ? 0 : depth->second));
-        command.push_back(std::to_string(key));
+    const bool full_chain = keys == chain;
+    std::unordered_map<KeyType, size_t> positions;
+    if (!full_chain) {
+        positions.reserve(chain.size());
+        for (size_t i = 0; i < chain.size(); ++i) {
+            positions.try_emplace(chain[i], i);
+        }
     }
-    auto replies = CommandPipeline({std::move(command)});
-    if (replies.size() != 1 || !CheckReplyArray(replies[0].get()) || replies[0]->elements != keys.size()) {
-        return std::vector<ErrorCode>(keys.size(), EC_ERROR);
+
+    // Keep the native WITHVALUES replies in hiredis until all requested
+    // positions have been decoded. Masked-out segments need no tree walk.
+    constexpr size_t segment_pages = kSegmentBytes / kBlockBytes;
+    const size_t segments = (chain.size() + segment_pages - 1) / segment_pages;
+    std::vector<bool> wanted(segments, full_chain);
+    if (!full_chain) {
+        for (const auto key : keys) {
+            const auto it = positions.find(key);
+            if (it != positions.end()) {
+                wanted[it->second / segment_pages] = true;
+            }
+        }
     }
-    std::vector<ErrorCode> results;
-    results.reserve(keys.size());
+
+    std::vector<CmdArgs> commands;
+    std::vector<size_t> starts;
+    for (size_t segment = 0; segment < segments; ++segment) {
+        if (!wanted[segment]) {
+            continue;
+        }
+        const size_t start = segment * segment_pages;
+        std::string path;
+        path.reserve(kSegmentBytes);
+        for (size_t i = start; i < std::min(start + segment_pages, chain.size()); ++i) {
+            AppendBlock(path, chain[i]);
+        }
+        starts.push_back(start);
+        commands.push_back({"PHPREFIXES", tree_key_, std::move(path), "LENGTHS", "WITHVALUES"});
+    }
+
+    auto replies = commands.empty() ? std::vector<ReplyUPtr>{} : CommandPipeline(commands);
+    std::vector<ErrorCode> results(keys.size(), EC_ERROR);
+    if (replies.size() != starts.size()) {
+        return results;
+    }
+    std::vector<const redisReply *> by_position(chain.size(), nullptr);
+    for (size_t i = 0; i < replies.size(); ++i) {
+        const auto *reply = replies[i].get();
+        if (!CheckReplyArray(reply)) {
+            return results;
+        }
+        for (size_t k = 0; k < reply->elements; ++k) {
+            const auto *row = reply->element[k];
+            if (!CheckReplyArray(row) || row->elements != 2 || !CheckReplyInteger(row->element[0])) {
+                return results;
+            }
+            const auto length = row->element[0]->integer;
+            if (length <= 0 || static_cast<size_t>(length) > commands[i][2].size() || length % kBlockBytes) {
+                return results;
+            }
+            by_position[starts[i] + length / kBlockBytes - 1] = row->element[1];
+        }
+    }
+
+    CmdArgs canonical{"EVAL_RO", kReadCanonical, "2", tree_key_, aliases_key_};
+    std::vector<size_t> unresolved;
     for (size_t i = 0; i < keys.size(); ++i) {
-        results.push_back(ParseFieldMap(replies[0]->element[i], out[i]));
+        size_t pos = i;
+        if (!full_chain) {
+            const auto it = positions.find(keys[i]);
+            pos = it == positions.end() ? chain.size() : it->second;
+        }
+        if (pos < by_position.size() && by_position[pos]) {
+            results[i] = ParseFieldMap(by_position[pos], out[i]);
+        } else {
+            unresolved.push_back(i);
+            canonical.push_back(std::to_string(keys[i]));
+        }
+    }
+    if (!unresolved.empty()) {
+        auto exact = CommandPipeline({std::move(canonical)});
+        if (exact.size() == 1 && CheckReplyArray(exact[0].get()) && exact[0]->elements == unresolved.size()) {
+            for (size_t j = 0; j < unresolved.size(); ++j) {
+                const auto i = unresolved[j];
+                results[i] = ParseFieldMap(exact[0]->element[j], out[i]);
+            }
+        }
     }
     return results;
 }
