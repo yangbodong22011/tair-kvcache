@@ -10,3 +10,5 @@ Redis 元数据后端的 `path_hash=1` 选项将每个 instance 的 block 元数
 - 升级会直接读取已有完整路径的 alias；已经存在的长路径不会因为读取而缩短。容量的 64 字节上限针对采用新布局创建的 alias。部署间对照应使用新建的 instance 和 Valkey。
 
 [实现](../../kv_cache_manager/meta/path_hash_redis_client.cc) · [Redis 元数据适配](../../kv_cache_manager/meta/meta_redis_backend.cc) · [位置选择](../../kv_cache_manager/manager/meta_searcher.cc)
+
+验证记录包括重新部署的 Hash / Path Hash 双环境、输入种子、逐次前缀 RPC、两个 checkpoint 写入顺序和旧完整路径的点查。[实验报告与复现脚本](https://github.com/yangbodong22011/agent-tasks/tree/main/kvcm-path-scenarios)
