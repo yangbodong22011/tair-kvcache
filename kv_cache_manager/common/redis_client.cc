@@ -822,50 +822,34 @@ std::vector<ErrorCode> RedisClient::GetAllFields(const std::vector<std::string> 
     std::vector<ErrorCode> ec_per_key;
     ec_per_key.reserve(keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
-        const ReplyUPtr &hgetall_reply = hgetall_replies[i];
-        if (!IsReplyOk(hgetall_reply.get()) || !CheckReplyArray(hgetall_reply.get())) {
+        const auto ec = ParseFieldMap(hgetall_replies[i].get(), out_field_maps[i]);
+        if (ec != EC_OK && ec != EC_NOENT) {
             KVCM_REDIS_LOG_ERROR("redis get all fields fail, key[%s] HGETALL fail", keys[i].c_str());
-            ec_per_key.emplace_back(EC_ERROR);
-            continue;
         }
-        if (hgetall_reply->elements == 0) {
-            ec_per_key.emplace_back(EC_NOENT);
-            continue;
-        }
-        if ((hgetall_reply->elements) & 1) { // elements should be even number
-            KVCM_REDIS_LOG_ERROR("redis get all fields fail, key[%s] HGETALL reply elements[%lu] is not even",
-                                 keys[i].c_str(),
-                                 hgetall_reply->elements);
-            ec_per_key.emplace_back(EC_ERROR);
-            continue;
-        }
-
-        bool hasError = false;
-        std::map<std::string, std::string> &out_field_map = out_field_maps[i];
-        for (size_t j = 0; j < hgetall_reply->elements; j += 2) {
-            const redisReply *field_name_reply = hgetall_reply->element[j];
-            std::string field_name;
-            if (!GetReplyStrOrNil(field_name_reply, field_name)) {
-                KVCM_REDIS_LOG_ERROR(
-                    "redis get all fields fail, key[%s] field name idx[%lu] get reply str fail", keys[i].c_str(), j);
-                ec_per_key[i] = EC_ERROR;
-                out_field_map.clear();
-                break;
-            }
-            const redisReply *field_value_reply = hgetall_reply->element[j + 1];
-            std::string field_value;
-            if (!GetReplyStrOrNil(field_value_reply, field_value)) {
-                KVCM_REDIS_LOG_ERROR(
-                    "redis get all fields fail, key[%s] field value idx[%lu] get reply str fail", keys[i].c_str(), j);
-                hasError = true;
-                out_field_map.clear();
-                break;
-            }
-            out_field_map.emplace(std::move(field_name), std::move(field_value));
-        }
-        ec_per_key.emplace_back(hasError ? EC_ERROR : EC_OK);
+        ec_per_key.push_back(ec);
     }
     return ec_per_key;
+}
+
+ErrorCode RedisClient::ParseFieldMap(const redisReply *reply, std::map<std::string, std::string> &out) const {
+    out.clear();
+    if (!IsReplyOk(reply) || !CheckReplyArray(reply) || reply->elements % 2 != 0) {
+        return EC_ERROR;
+    }
+    if (reply->elements == 0) {
+        return EC_NOENT;
+    }
+
+    for (size_t i = 0; i < reply->elements; i += 2) {
+        std::string field;
+        std::string value;
+        if (!GetReplyStrOrNil(reply->element[i], field) || !GetReplyStrOrNil(reply->element[i + 1], value)) {
+            out.clear();
+            return EC_ERROR;
+        }
+        out.emplace(std::move(field), std::move(value));
+    }
+    return EC_OK;
 }
 
 std::vector<ErrorCode> RedisClient::Exists(const std::vector<std::string> &keys, std::vector<bool> &out_is_exist_vec) {

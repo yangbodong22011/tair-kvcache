@@ -91,6 +91,7 @@ public:
                                     std::vector<CmdArgs> &out_cmds);
 
 protected:
+    ErrorCode ParseFieldMap(const redisReply *reply, std::map<std::string, std::string> &out) const;
     bool IsReplyOk(const redisReply *reply) const;
     bool CheckReplyInteger(const redisReply *reply) const;
     bool CheckReplyArray(const redisReply *reply) const;

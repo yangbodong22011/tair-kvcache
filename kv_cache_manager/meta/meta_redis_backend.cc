@@ -6,6 +6,7 @@
 #include "kv_cache_manager/common/timestamp_util.h"
 #include "kv_cache_manager/config/meta_storage_backend_config.h"
 #include "kv_cache_manager/meta/common.h"
+#include "kv_cache_manager/meta/path_hash_redis_client.h"
 #include "kv_cache_manager/meta/utils.h"
 #include "kv_cache_manager/metrics/metrics_collector.h"
 
@@ -16,6 +17,9 @@ MetaRedisBackend::~MetaRedisBackend() { [[maybe_unused]] ErrorCode _ = Close(); 
 std::string MetaRedisBackend::GetStorageType() noexcept { return META_REDIS_BACKEND_TYPE_STR; }
 
 std::shared_ptr<RedisClient> MetaRedisBackend::CreateRedisClient() const {
+    if (path_hash_) {
+        return std::make_shared<PathHashRedisClient>(storage_uri_, instance_id_, cache_key_prefix_);
+    }
     return std::make_shared<RedisClient>(storage_uri_);
 }
 
@@ -41,6 +45,8 @@ ErrorCode MetaRedisBackend::Init(const std::string &instance_id,
     }
 
     storage_uri_ = StandardUri::FromUri(config->GetStorageUri());
+    const auto path_hash_option = storage_uri_.GetParam("path_hash");
+    path_hash_ = path_hash_option == "true" || path_hash_option == "1";
     int64_t tmp_timeout_ms = 0;
     storage_uri_.GetParamAs("timeout_ms", tmp_timeout_ms);
     if (tmp_timeout_ms > 0) {
@@ -123,6 +129,10 @@ std::vector<ErrorCode> MetaRedisBackend::Put(RequestContext *request_context,
         KVCM_INTERVAL_LOG_WARN(10, "put fail, fail to acquire redis client, instance[%s]", instance_id_.c_str());
         return std::vector<ErrorCode>(keys.size(), EC_TIMEOUT);
     }
+    if (path_hash_) {
+        auto *client = static_cast<PathHashRedisClient *>(handle.operator->());
+        return client->WriteBlocks(keys, field_maps, request_context ? request_context->block_chain() : nullptr, true);
+    }
     std::vector<std::string> full_keys = AppendPrefixToKeys(cache_key_prefix_, keys);
     return handle->Set(full_keys, field_maps);
 }
@@ -145,6 +155,10 @@ std::vector<ErrorCode> MetaRedisBackend::Upsert(RequestContext *request_context,
     if (!handle) {
         KVCM_INTERVAL_LOG_WARN(10, "upsert fail, fail to acquire redis client, instance[%s]", instance_id_.c_str());
         return std::vector<ErrorCode>(keys.size(), EC_TIMEOUT);
+    }
+    if (path_hash_) {
+        auto *client = static_cast<PathHashRedisClient *>(handle.operator->());
+        return client->WriteBlocks(keys, field_maps, request_context ? request_context->block_chain() : nullptr, false);
     }
     std::vector<std::string> full_keys = AppendPrefixToKeys(cache_key_prefix_, keys);
     return handle->Upsert(full_keys, field_maps);
@@ -229,9 +243,11 @@ std::vector<ErrorCode> MetaRedisBackend::GetLocations(RequestContext *request_co
             10, "get locations fail, fail to acquire redis client, instance[%s]", instance_id_.c_str());
         return std::vector<ErrorCode>(keys.size(), EC_TIMEOUT);
     }
-    std::vector<std::string> full_keys = AppendPrefixToKeys(cache_key_prefix_, keys);
     FieldMapVec field_maps;
-    std::vector<ErrorCode> results = handle->GetAllFields(full_keys, field_maps);
+    const auto *chain = request_context ? request_context->block_chain() : nullptr;
+    auto results = path_hash_ && chain
+                       ? static_cast<PathHashRedisClient *>(handle.operator->())->GetPrefixFields(keys, *chain, field_maps)
+                       : handle->GetAllFields(AppendPrefixToKeys(cache_key_prefix_, keys), field_maps);
 
     const int64_t serde_begin = TimestampUtil::GetCurrentTimeUs();
     out_locations.resize(keys.size());
@@ -411,7 +427,10 @@ ErrorCode MetaRedisBackend::ListKeys(RequestContext * /*request_context*/,
         return EC_TIMEOUT;
     }
     std::vector<std::string> full_keys;
-    ErrorCode ec = handle->Scan(cache_key_prefix_, cursor, limit, out_next_cursor, full_keys);
+    ErrorCode ec = path_hash_
+                       ? static_cast<PathHashRedisClient *>(handle.operator->())
+                             ->ScanBlocks(cursor, limit, out_next_cursor, full_keys)
+                       : handle->Scan(cache_key_prefix_, cursor, limit, out_next_cursor, full_keys);
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("list keys fail, scan redis fail, instance[%s]", instance_id_.c_str());
         return ec;
@@ -460,7 +479,9 @@ ErrorCode MetaRedisBackend::RandomSample(RequestContext * /*request_context*/,
         return EC_TIMEOUT;
     }
     std::vector<std::string> full_keys;
-    ErrorCode ec = handle->Rand(cache_key_prefix_, count, full_keys);
+    ErrorCode ec = path_hash_
+                       ? static_cast<PathHashRedisClient *>(handle.operator->())->SampleBlocks(count, full_keys)
+                       : handle->Rand(cache_key_prefix_, count, full_keys);
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("random fail, rand redis fail, instance[%s]", instance_id_.c_str());
         return ec;

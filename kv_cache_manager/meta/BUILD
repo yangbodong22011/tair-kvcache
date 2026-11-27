@@ -228,13 +228,16 @@ cc_library(
     name = "meta_redis_backend",
     srcs = [
         "meta_redis_backend.cc",
+        "path_hash_redis_client.cc",
     ],
     hdrs = [
         "meta_redis_backend.h",
+        "path_hash_redis_client.h",
     ],
     deps = [
         ":common",
         ":meta_storage_backend",
+        ":types",
         ":utils",
         "//kv_cache_manager/common:client_pool",
         "//kv_cache_manager/common:redis_client",

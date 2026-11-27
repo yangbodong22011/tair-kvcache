@@ -792,6 +792,11 @@ MetaIndexer::Result MetaIndexer::ReadModifyWriteBlock(RequestContext *request_co
     auto ephemeral_request_context =
         std::make_shared<RequestContext>("read_modify_write_block", ephemeral_metrics_collector);
 
+    std::optional<RequestContext::BlockChainScope> block_chain;
+    if (const auto *chain = request_context->block_chain()) {
+        block_chain.emplace(*ephemeral_request_context, *chain);
+    }
+
     std::vector<IndexBatch> batches = MakeBatches(keys);
     KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, meta_indexer, query_batch_num, batches.size());
 

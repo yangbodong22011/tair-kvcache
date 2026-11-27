@@ -1702,7 +1702,10 @@ CacheManager::StartWriteCache(RequestContext *request_context,
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, StartWriteCacheInfo, "start write cache failed");
         KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, ManagerBatchAddLocation);
         std::vector<MetaSearcher::AddLocationResult> add_results;
-        ec = meta_searcher->BatchAddLocation(request_context, new_keys, new_locations, add_results);
+        {
+            RequestContext::BlockChainScope block_chain(*request_context, query_keys);
+            ec = meta_searcher->BatchAddLocation(request_context, new_keys, new_locations, add_results);
+        }
         KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, ManagerBatchAddLocation);
         if (ec != EC_OK) {
             RollbackAddLocations(request_context, instance_id, new_keys, new_locations, add_results);

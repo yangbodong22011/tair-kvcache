@@ -1806,6 +1806,7 @@ ErrorCode MetaSearcher::PrefixMatch(RequestContext *request_context,
     }
     // TODO: need to confirm shard lock range
     // TODO: use smaller batch if many prefix missed a lot
+    RequestContext::BlockChainScope block_chain(*request_context, keys);
     ErrorCode ec = PrefixMatchBestLocationImpl(request_context, query_keys, out_locations, policy);
     if (ec != EC_OK) {
         KVCM_LOG_DEBUG("PrefixMatchBestLocationImpl failed");

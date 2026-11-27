@@ -1,11 +1,13 @@
 #pragma once
 
 #include <cassert>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "kv_cache_manager/common/tracer.h"
 #include "kv_cache_manager/metrics/metrics_collector.h"
@@ -26,6 +28,23 @@ namespace kv_cache_manager {
 
 class RequestContext : std::enable_shared_from_this<RequestContext> {
 public:
+    // Prefix order belongs to the request, even when a mask or write filter
+    // leaves only a subset of the blocks for the storage operation.
+    class BlockChainScope {
+    public:
+        BlockChainScope(RequestContext &context, const std::vector<int64_t> &blocks)
+            : context_(context), previous_(std::exchange(context.block_chain_, &blocks)) {}
+        ~BlockChainScope() { context_.block_chain_ = previous_; }
+        BlockChainScope(const BlockChainScope &) = delete;
+        BlockChainScope &operator=(const BlockChainScope &) = delete;
+
+    private:
+        RequestContext &context_;
+        const std::vector<int64_t> *previous_;
+    };
+
+    const std::vector<int64_t> *block_chain() const { return block_chain_; }
+
     struct JsonFragment {
         std::string json;
         // True only when the producer completed a full JSON object.
@@ -104,6 +123,7 @@ private:
         ResponseJsonKind kind_ = ResponseJsonKind::kAccessLogSummary;
     };
 
+    const std::vector<int64_t> *block_chain_ = nullptr;
     bool need_span_tracer_ = false;
     std::string trace_id_;   // 用户传递的trace_id
     std::string request_id_; // 为每一次请求生成的request_id

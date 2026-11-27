@@ -106,6 +106,7 @@ private:
     std::string instance_id_;
     std::string cache_key_prefix_;
     std::string metadata_key_;
+    bool path_hash_ = false;
     int64_t timeout_ms_ = 1000;
     const RedisLocationCodec codec_;
     LocationIdInterner id_interner_;
