@@ -35,7 +35,7 @@ struct BlockPath {
 
 // Keep a single location payload per block. The alias is needed because
 // finish, revoke, and exact reads identify a block without its ancestors.
-// Keep the canonical path stable until its last field is removed.
+// A standalone checkpoint can acquire its segment path when its full chain arrives.
 constexpr char kWriteBlocks[] = R"lua(
 local replace = ARGV[1] == '1'
 local results = {}
@@ -44,16 +44,28 @@ while i <= #ARGV do
     local id = ARGV[i]
     local count = tonumber(ARGV[i + 2])
     local path = redis.call('HGET', KEYS[2], id)
-    if replace and path then
-        redis.call('PHDEL', KEYS[1], path)
+    local target = path or ARGV[i + 1]
+    if path and #path == 8 and #ARGV[i + 1] > 8 and count > 0 then
+        target = ARGV[i + 1]
+        if not replace then
+            -- The sidecar and full KV writers can arrive in either order.
+            local existing = redis.call('PHGETALL', KEYS[1], path)
+            for j = 1, #existing, 2 do
+                redis.call('PHSET', KEYS[1], target, 'FIELDS', 1, existing[j], existing[j + 1])
+            end
+        end
     end
     if count > 0 then
-        local target = path or ARGV[i + 1]
+        if replace and path == target then
+            redis.call('PHDEL', KEYS[1], path)
+        end
         redis.call('PHSET', KEYS[1], target, 'FIELDS', count, unpack(ARGV, i + 3, i + 2 + 2 * count))
-        if not path then
+        if target ~= path then
             redis.call('HSET', KEYS[2], id, target)
+            if path then redis.call('PHDEL', KEYS[1], path) end
         end
     elseif replace and path then
+        redis.call('PHDEL', KEYS[1], path)
         redis.call('HDEL', KEYS[2], id)
     end
     results[#results + 1] = 1
