@@ -73,12 +73,33 @@ end
 return result
 )lua";
 
+// Readers of exact metadata (write reservation, finish, scans and batch get)
+// often request hundreds of pages at once. Resolve one bounded group per
+// script and preserve the original RESP reply shape for each operation.
 constexpr char kReadExact[] = R"lua(
-local path = redis.call('HGET', KEYS[2], ARGV[1])
-if ARGV[2] == 'PHPATHEXISTS' then
-    return path and redis.call('PHPATHEXISTS', KEYS[1], path) or 0
+local op = ARGV[1]
+local result = {}
+local i = 2
+while i <= #ARGV do
+    local path = redis.call('HGET', KEYS[2], ARGV[i])
+    local n = tonumber(ARGV[i + 1])
+    local value
+    if path then
+        value = redis.pcall(op, KEYS[1], path, unpack(ARGV, i + 2, i + n + 1))
+    elseif op == 'PHPATHEXISTS' then
+        value = 0
+    elseif op == 'PHSCAN' then
+        value = {'0', {}}
+    else
+        value = {}
+        if op == 'PHGET' then
+            for k = 1, n do value[k] = false end
+        end
+    end
+    result[#result + 1] = value
+    i = i + n + 2
 end
-return redis.call(ARGV[2], KEYS[1], path or '', unpack(ARGV, 3))
+return result
 )lua";
 
 constexpr char kDeleteExact[] = R"lua(
@@ -245,18 +266,33 @@ PathHashRedisClient::GetPrefixFields(const KeyVector &keys, const KeyVector &cha
 }
 
 std::vector<RedisClient::ReplyUPtr> PathHashRedisClient::TryExecPipeline(const std::vector<CmdArgs> &cmds) {
+    if (cmds.empty()) {
+        return {};
+    }
+    const auto is_block = [&](const CmdArgs &cmd) {
+        return cmd.size() >= 2 && cmd[1].compare(0, cache_key_prefix_.size(), cache_key_prefix_) == 0;
+    };
+    if (std::none_of(cmds.begin(), cmds.end(), is_block)) {
+        return RedisClient::TryExecPipeline(cmds);
+    }
+
+    constexpr size_t max_batch = 128;
     std::vector<CmdArgs> converted;
-    converted.reserve(cmds.size());
-    for (const auto &cmd : cmds) {
-        if (cmd.size() < 2 || cmd[1].compare(0, cache_key_prefix_.size(), cache_key_prefix_) != 0) {
+    std::vector<size_t> batch_sizes;
+    for (size_t i = 0; i < cmds.size();) {
+        const auto &cmd = cmds[i];
+        if (!is_block(cmd)) {
             converted.push_back(cmd);
+            batch_sizes.push_back(0);
+            ++i;
             continue;
         }
-        const auto id = cmd[1].substr(cache_key_prefix_.size());
         if (cmd[0] == "DEL" || cmd[0] == "HDEL") {
-            CmdArgs translated{"EVAL", kDeleteExact, "2", tree_key_, aliases_key_, id};
+            CmdArgs translated{"EVAL", kDeleteExact, "2", tree_key_, aliases_key_, cmd[1].substr(cache_key_prefix_.size())};
             translated.insert(translated.end(), cmd.begin() + 2, cmd.end());
             converted.push_back(std::move(translated));
+            batch_sizes.push_back(0);
+            ++i;
             continue;
         }
 
@@ -270,15 +306,41 @@ std::vector<RedisClient::ReplyUPtr> PathHashRedisClient::TryExecPipeline(const s
         } else if (cmd[0] == "HSCAN") {
             op = "PHSCAN";
         } else {
-            // Current metadata mutations use WriteBlocks or the delete script.
             return {};
         }
-
-        CmdArgs translated{"EVAL_RO", kReadExact, "2", tree_key_, aliases_key_, id, std::move(op)};
-        translated.insert(translated.end(), cmd.begin() + 2, cmd.end());
-        converted.push_back(std::move(translated));
+        CmdArgs batch{"EVAL_RO", kReadExact, "2", tree_key_, aliases_key_, std::move(op)};
+        const size_t start = i;
+        while (i < cmds.size() && i - start < max_batch && is_block(cmds[i]) && cmds[i][0] == cmd[0]) {
+            const auto &item = cmds[i++];
+            batch.push_back(item[1].substr(cache_key_prefix_.size()));
+            batch.push_back(std::to_string(item.size() - 2));
+            batch.insert(batch.end(), item.begin() + 2, item.end());
+        }
+        converted.push_back(std::move(batch));
+        batch_sizes.push_back(i - start);
     }
-    return RedisClient::TryExecPipeline(converted);
+
+    auto combined = RedisClient::TryExecPipeline(converted);
+    if (combined.size() != converted.size()) {
+        return {};
+    }
+    std::vector<ReplyUPtr> output;
+    output.reserve(cmds.size());
+    for (size_t i = 0; i < combined.size(); ++i) {
+        auto &reply = combined[i];
+        if (!batch_sizes[i]) {
+            output.push_back(std::move(reply));
+            continue;
+        }
+        if (!CheckReplyArray(reply.get()) || reply->elements != batch_sizes[i]) {
+            return {};
+        }
+        for (size_t k = 0; k < reply->elements; ++k) {
+            output.emplace_back(reply->element[k], reply.get_deleter());
+            reply->element[k] = nullptr;
+        }
+    }
+    return output;
 }
 
 ErrorCode PathHashRedisClient::ScanBlocks(const std::string &cursor,
