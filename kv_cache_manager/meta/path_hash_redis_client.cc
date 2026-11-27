@@ -6,6 +6,7 @@ namespace kv_cache_manager {
 namespace {
 
 constexpr size_t kBlockBytes = sizeof(uint64_t);
+constexpr size_t kSegmentBytes = 8 * kBlockBytes;
 
 void AppendBlock(std::string &path, KeyType block) {
     const auto bits = static_cast<uint64_t>(block);
@@ -35,21 +36,19 @@ struct BlockPath {
 // finish, revoke, and exact reads identify a block without its ancestors.
 // Keep the canonical path stable until its last field is removed.
 constexpr char kWriteBlocks[] = R"lua(
-local chain = ARGV[1]
-local replace = ARGV[2] == '1'
+local replace = ARGV[1] == '1'
 local results = {}
-local i = 3
+local i = 2
 while i <= #ARGV do
     local id = ARGV[i]
-    local depth = tonumber(ARGV[i + 1])
-    local count = tonumber(ARGV[i + 3])
+    local count = tonumber(ARGV[i + 2])
     local path = redis.call('HGET', KEYS[2], id)
     if replace and path then
         redis.call('PHDEL', KEYS[1], path)
     end
     if count > 0 then
-        local target = path or (depth > 0 and string.sub(chain, 1, depth) or ARGV[i + 2])
-        redis.call('PHSET', KEYS[1], target, 'FIELDS', count, unpack(ARGV, i + 4, i + 3 + 2 * count))
+        local target = path or ARGV[i + 1]
+        redis.call('PHSET', KEYS[1], target, 'FIELDS', count, unpack(ARGV, i + 3, i + 2 + 2 * count))
         if not path then
             redis.call('HSET', KEYS[2], id, target)
         end
@@ -57,7 +56,7 @@ while i <= #ARGV do
         redis.call('HDEL', KEYS[2], id)
     end
     results[#results + 1] = 1
-    i = i + 4 + 2 * count
+    i = i + 3 + 2 * count
 end
 return results
 )lua";
@@ -65,13 +64,18 @@ return results
 // The result is aligned to the requested block keys, preserving masked
 // positions and explicit misses for the existing KVCM location selector.
 constexpr char kReadPrefix[] = R"lua(
-local rows = redis.call('PHPREFIXES', KEYS[1], ARGV[1], 'LENGTHS', 'WITHVALUES')
+local chain = ARGV[1]
+local width = tonumber(ARGV[2])
 local fields_by_depth = {}
-for _, row in ipairs(rows) do
-    fields_by_depth[row[1]] = row[2]
+for offset = 0, #chain - 1, width do
+    local segment = string.sub(chain, offset + 1, offset + width)
+    local rows = redis.call('PHPREFIXES', KEYS[1], segment, 'LENGTHS', 'WITHVALUES')
+    for _, row in ipairs(rows) do
+        fields_by_depth[offset + row[1]] = row[2]
+    end
 end
 local result = {}
-for i = 2, #ARGV, 2 do
+for i = 3, #ARGV, 2 do
     local fields = fields_by_depth[tonumber(ARGV[i])]
     if not fields then
         local path = redis.call('HGET', KEYS[2], ARGV[i + 1])
@@ -129,16 +133,18 @@ std::vector<ErrorCode> PathHashRedisClient::WriteBlocks(const KeyVector &keys,
         return std::vector<ErrorCode>(keys.size(), EC_BADARGS);
     }
     BlockPath path(chain);
-    CmdArgs command{"EVAL", kWriteBlocks, "2", tree_key_, aliases_key_, std::move(path.bytes), replace ? "1" : "0"};
+    CmdArgs command{"EVAL", kWriteBlocks, "2", tree_key_, aliases_key_, replace ? "1" : "0"};
     for (size_t i = 0; i < keys.size(); ++i) {
         const auto depth = path.depths.find(keys[i]);
-        std::string standalone;
+        std::string target;
         if (depth == path.depths.end()) {
-            AppendBlock(standalone, keys[i]);
+            AppendBlock(target, keys[i]);
+        } else {
+            const size_t start = (depth->second - 1) / kSegmentBytes * kSegmentBytes;
+            target = path.bytes.substr(start, depth->second - start);
         }
         command.push_back(std::to_string(keys[i]));
-        command.push_back(std::to_string(depth == path.depths.end() ? 0 : depth->second));
-        command.push_back(std::move(standalone));
+        command.push_back(std::move(target));
         command.push_back(std::to_string(fields[i].size()));
         for (const auto &[name, value] : fields[i]) {
             command.push_back(name);
@@ -164,7 +170,8 @@ PathHashRedisClient::GetPrefixFields(const KeyVector &keys, const KeyVector &cha
         return {};
     }
     BlockPath path(&chain);
-    CmdArgs command{"EVAL_RO", kReadPrefix, "2", tree_key_, aliases_key_, std::move(path.bytes)};
+    CmdArgs command{"EVAL_RO", kReadPrefix, "2", tree_key_, aliases_key_, std::move(path.bytes),
+                    std::to_string(kSegmentBytes)};
     for (auto key : keys) {
         const auto depth = path.depths.find(key);
         command.push_back(std::to_string(depth == path.depths.end() ? 0 : depth->second));
